@@ -4,25 +4,28 @@ on:
   workflow_dispatch:
     inputs:
       temple:
-        description: "random = temples/ folder ki images me se koi bhi | ya image ka naam likho (bina .png ke)"
+        description: "random = temples/ ki images me se koi bhi | ya image ka naam likho (bina .png ke). Image ka naam mandir ka naam ho, e.g. Dwarkadhish Temple.png"
         default: "random"
       wiki:
         description: "Sirf tab: Wikipedia title (jab temple khali ho)"
         default: ""
+      place:
+        description: "Mandir ka Wikipedia naam (khali = image ke naam se). Location, state, Hindi naam isi se aate hain"
+        default: ""
       state:
-        description: "State (English) - khali = temples.json se, wo bhi na ho to Gujarat"
+        description: "State (English) - khali = location se apne aap"
         default: ""
       state_hi:
-        description: "State (Hindi) - khali = temples.json se"
+        description: "State (Hindi) - khali = apne aap"
         default: ""
       caption:
-        description: "Hindi caption - khali = temples.json se"
+        description: "Hindi caption - khali = Wikipedia ke Hindi naam se"
         default: ""
       lat:
-        description: "Latitude - khali = temples.json se, wo bhi na ho to state ka beech"
+        description: "Latitude - khali = Wikipedia se apne aap"
         default: ""
       lon:
-        description: "Longitude - khali = temples.json se, wo bhi na ho to state ka beech"
+        description: "Longitude - khali = Wikipedia se apne aap"
         default: ""
 
 jobs:
@@ -50,6 +53,7 @@ jobs:
         env:
           TEMPLE: ${{ inputs.temple }}
           WIKI: ${{ inputs.wiki }}
+          PLACE: ${{ inputs.place }}
           STATE: ${{ inputs.state }}
           STATE_HI: ${{ inputs.state_hi }}
           CAPTION: ${{ inputs.caption }}
@@ -58,6 +62,7 @@ jobs:
         run: |
           args=(--out map_animation.mp4)
           if [ -n "$TEMPLE" ]; then args+=(--temple "$TEMPLE"); else args+=(--wiki "$WIKI"); fi
+          [ -n "$PLACE" ]    && args+=(--place "$PLACE")
           [ -n "$STATE" ]    && args+=(--state "$STATE")
           [ -n "$STATE_HI" ] && args+=(--state-hi "$STATE_HI")
           [ -n "$CAPTION" ]  && args+=(--caption "$CAPTION")
