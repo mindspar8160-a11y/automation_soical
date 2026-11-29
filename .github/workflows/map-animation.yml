@@ -3,37 +3,27 @@ name: Map animation
 on:
   workflow_dispatch:
     inputs:
+      temple:
+        description: "random = temples/ folder se koi bhi mandir | ya naam likho (e.g. dwarka) | khali = Wikipedia photo"
+        default: "random"
       wiki:
-        description: "Wikipedia title of the temple (English) - tab use hoga jab img khali ho"
-        default: "Dwarkadhish Temple"
-      img:
-        description: "Repo ke andar mandir image ka path, e.g. temples/dwarka.png (khali = wiki photo)"
+        description: "Sirf tab: Wikipedia title (jab temple khali ho)"
+        default: ""
+      state:
+        description: "State (English) - khali = temples.json se"
+        default: ""
+      state_hi:
+        description: "State (Hindi) - khali = temples.json se"
+        default: ""
+      caption:
+        description: "Hindi caption - khali = temples.json se"
         default: ""
       lat:
-        description: "Latitude (img dene par zaroori, warna khali)"
+        description: "Latitude - khali = temples.json se"
         default: ""
       lon:
-        description: "Longitude (img dene par zaroori, warna khali)"
+        description: "Longitude - khali = temples.json se"
         default: ""
-      style:
-        description: "Mandir ka style"
-        type: choice
-        default: "auto"
-        options:
-          - auto
-          - cartoon
-          - papercut
-          - toon
-          - original
-      state:
-        description: "State name in English"
-        default: "Gujarat"
-      state_hi:
-        description: "State name in Hindi"
-        default: "गुजरात"
-      caption:
-        description: "Hindi caption"
-        default: "समुद्र तट पर द्वारका"
 
 jobs:
   render:
@@ -51,36 +41,32 @@ jobs:
           sudo apt-get install -y ffmpeg fonts-noto-core libraqm0 libfribidi0
 
       - name: Python packages
-        run: pip install pillow numpy rembg onnxruntime opencv-python-headless
+        run: pip install pillow numpy onnxruntime rembg opencv-python-headless
 
-      - name: Cache rembg model
-        uses: actions/cache@v4
-        with:
-          path: ~/.rembg
-          key: rembg-isnet-general-use
+      - name: Available temples
+        run: ls -1 temples || echo "temples/ folder nahi hai"
 
       - name: Render video
         env:
+          TEMPLE: ${{ inputs.temple }}
           WIKI: ${{ inputs.wiki }}
-          IMG: ${{ inputs.img }}
-          LAT: ${{ inputs.lat }}
-          LON: ${{ inputs.lon }}
-          STYLE: ${{ inputs.style }}
           STATE: ${{ inputs.state }}
           STATE_HI: ${{ inputs.state_hi }}
           CAPTION: ${{ inputs.caption }}
+          LAT: ${{ inputs.lat }}
+          LON: ${{ inputs.lon }}
         run: |
-          args=(--state "$STATE" --state-hi "$STATE_HI" --caption "$CAPTION"
-                --style "$STYLE" --save-sprite temple_sprite.png --out map_animation.mp4)
-          if [ -n "$IMG" ]; then args+=(--img "$IMG"); else args+=(--wiki "$WIKI"); fi
-          if [ -n "$LAT" ]; then args+=(--lat "$LAT"); fi
-          if [ -n "$LON" ]; then args+=(--lon "$LON"); fi
+          args=(--out map_animation.mp4)
+          if [ -n "$TEMPLE" ]; then args+=(--temple "$TEMPLE"); else args+=(--wiki "$WIKI"); fi
+          [ -n "$STATE" ]    && args+=(--state "$STATE")
+          [ -n "$STATE_HI" ] && args+=(--state-hi "$STATE_HI")
+          [ -n "$CAPTION" ]  && args+=(--caption "$CAPTION")
+          [ -n "$LAT" ]      && args+=(--lat "$LAT")
+          [ -n "$LON" ]      && args+=(--lon "$LON")
           python map_animation.py "${args[@]}"
 
       - uses: actions/upload-artifact@v4
         with:
           name: map-animation
-          path: |
-            map_animation.mp4
-            temple_sprite.png
-            
+          path: map_animation.mp4
+          
