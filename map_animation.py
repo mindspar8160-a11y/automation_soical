@@ -27,6 +27,7 @@ import io
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import urllib.parse
@@ -174,6 +175,77 @@ def wiki_info(title):
     thumb = page.get("thumbnail", {}).get("source")
     co = page.get("coordinates", [{}])[0]
     return (fetch(thumb) if thumb else None), co.get("lat"), co.get("lon")
+
+
+GENERIC = re.compile(r"^(new project|img|image|photo|untitled|screenshot|design|canva|\d+|temple\d*$)", re.I)
+
+
+def clean_name(stem):
+    n = re.sub(r"\[.*?\]|\(.*?\)", " ", stem)
+    n = re.sub(r"[_\-]+", " ", n)
+    return re.sub(r"\s+", " ", n).strip()
+
+
+def plausible_name(stem):
+    n = clean_name(stem)
+    return bool(n) and not GENERIC.match(n) and len(n) >= 4
+
+
+def wiki_geo(name):
+    """Mandir ke naam se Wikipedia se (lat, lon, hindi title, matched title). Photo nahi leta."""
+    def query(extra):
+        q = urllib.parse.urlencode(dict({"action": "query", "format": "json", "redirects": 1,
+                                         "prop": "coordinates|langlinks", "lllang": "hi", "lllimit": 1,
+                                         "colimit": 1}, **extra))
+        d = json.loads(fetch("https://en.wikipedia.org/w/api.php?" + q))
+        return next(iter(d.get("query", {}).get("pages", {"x": {}}).values()))
+
+    def ok(page):
+        co = (page.get("coordinates") or [{}])[0]
+        la, lo = co.get("lat"), co.get("lon")
+        if la is not None and 6 <= la <= 38 and 67 <= lo <= 98:        # India ke andar hi
+            hi = (page.get("langlinks") or [{}])[0].get("*")
+            return la, lo, hi, page.get("title")
+        return None
+
+    try:
+        r = ok(query({"titles": name}))
+        if r:
+            return r
+        sq = urllib.parse.urlencode({"action": "query", "format": "json", "list": "search",
+                                     "srsearch": name + " temple India", "srlimit": 3})
+        hits = json.loads(fetch("https://en.wikipedia.org/w/api.php?" + sq))["query"]["search"]
+        for h in hits:
+            r = ok(query({"titles": h["title"]}))
+            if r:
+                return r
+    except Exception as e:                                             # network/API fail
+        print("Wikipedia lookup fail:", e, flush=True)
+    return None
+
+
+def state_at(states_path, lat, lon):
+    """Point kis state me hai (ray casting); coast par bahar ho to sabse paas wala state. -> (name, name_hi)"""
+    feats = json.load(open(states_path, encoding="utf-8"))["features"]
+    best, bd = None, 1e9
+    for f in feats:
+        p = f["properties"]
+        if not (p.get("iso_a2") == "IN" or p.get("admin") == "India"):
+            continue
+        ft = feat_from(f)
+        if not ft:
+            continue
+        for ring, bb in ft["rings"]:
+            x, y = ring[:, 0], ring[:, 1]
+            if bb[0] <= lon <= bb[2] and bb[1] <= lat <= bb[3]:
+                x1, y1 = np.roll(x, -1), np.roll(y, -1)
+                cond = ((y > lat) != (y1 > lat)) & (lon < (x1 - x) * (lat - y) / (y1 - y + 1e-12) + x)
+                if cond.sum() % 2 == 1:
+                    return ft["name"], p.get("name_hi")
+            d = np.min(((x - lon) * COS) ** 2 + (y - lat) ** 2)
+            if d < bd:
+                best, bd = (ft["name"], p.get("name_hi")), d
+    return best if best and bd < 4 else (None, None)                  # ~2 degree se door = shak
 
 
 def knockout_white(img, thresh=38):
@@ -423,6 +495,7 @@ def main():
     ap.add_argument("--wiki", help="Wikipedia article title, e.g. 'Dwarkadhish Temple'")
     ap.add_argument("--temple", help="temples/ folder me mandir ka naam (e.g. dwarka), ya 'random' = folder se koi bhi")
     ap.add_argument("--temple-dir", default="temples")
+    ap.add_argument("--place", help="mandir ka Wikipedia naam (location/state/Hindi naam ke liye), e.g. 'Dwarkadhish Temple'")
     ap.add_argument("--seed", type=int, help="random chunav fix karna ho to")
     ap.add_argument("--img", help="local mandir ki jpg/png (wiki ki jagah)")
     ap.add_argument("--no-rembg", action="store_true", help="image already transparent PNG hai")
@@ -460,6 +533,10 @@ def main():
             ok = sorted(files)
             if not ok:
                 sys.exit(f"{d}/ me koi image nahi mili (.png/.webp/.jpg).")
+            good = [k for k in ok if k in meta_all or plausible_name(k)]
+            if good and len(good) < len(ok):
+                print("SKIP (naam se mandir pehchana nahi ja sakta, rename karo):", ", ".join(sorted(set(ok) - set(good))), flush=True)
+                ok = good
             rnd = random.Random(a.seed) if a.seed is not None else random
             a.temple = rnd.choice(ok)
             print(f"random mandir chuna: {a.temple}  (total {len(ok)} me se)", flush=True)
@@ -477,9 +554,7 @@ def main():
         a.state = a.state or meta.get("state")
         a.state_hi = a.state_hi or meta.get("state_hi")
         a.caption = a.caption or meta.get("caption")
-    a.state = a.state or "Gujarat"
-    a.state_hi = a.state_hi or "गुजरात"
-    a.caption = a.caption or "समुद्र तट पर द्वारका"
+        a.place = a.place or meta.get("wiki") or (clean_name(a.temple) if plausible_name(a.temple) else None)
 
     # --- temple image + location
     raw, lat, lon = None, a.lat, a.lon
@@ -496,11 +571,31 @@ def main():
     if (lat is None or lon is None) and not a.img:
         sys.exit("Coordinates nahi mile. --lat aur --lon do.")
     src = Image.open(io.BytesIO(raw))
+    hi_title = None
+    place = a.place or (clean_name(os.path.splitext(os.path.basename(a.img))[0]) if a.img else None)
+    if a.img and (lat is None or lon is None) and place and (a.place or plausible_name(place)):
+        g = wiki_geo(place)
+        if g:
+            lat, lon, hi_title, matched = g
+            print(f"Wikipedia: '{place}' -> '{matched}' ({lat:.4f}, {lon:.4f})", flush=True)
+        else:
+            print(f"NOTE: '{place}' ki location Wikipedia par nahi mili. Image ka naam mandir ke naam par rakho "
+                  f"(e.g. 'Dwarkadhish Temple.png') ya temples.json me lat/lon do.", flush=True)
     if lat is not None and lon is not None:
         print(f"temple location: {lat:.4f}, {lon:.4f}", flush=True)
 
     # --- map data
-    target, others, neigh = load_geo(a.states_geojson or cached(STATES_URL),
+    states_path = a.states_geojson or cached(STATES_URL)
+    ne_hi = None
+    if not a.state and lat is not None and lon is not None:
+        nm, ne_hi = state_at(states_path, lat, lon)
+        if nm:
+            a.state = nm
+            print(f"state (location se): {nm}", flush=True)
+    a.state = a.state or "Gujarat"
+    a.state_hi = a.state_hi or ne_hi or a.state
+    a.caption = a.caption or hi_title or (place if place else "") or "मंदिर"
+    target, others, neigh = load_geo(states_path,
                                      a.countries_geojson or cached(COUNTRIES_URL), a.state)
     if lat is None or lon is None:
         ring = max((r for r, _ in target["rings"]), key=len)
