@@ -39,6 +39,7 @@ W, H, FPS = 1080, 1920, 30
 CY = H * 0.42                      # map ka screen-center (neeche caption ke liye jagah)
 COS = math.cos(math.radians(22))   # simple equirectangular correction
 UA = {"User-Agent": "map-animation/1.0 (personal project)"}
+REMBG_MODEL = os.environ.get("REMBG_MODEL", "isnet-general-use")   # halka (~170MB) aur building ke liye achha
 CACHE = os.path.expanduser("~/.cache/map_animation")
 NE = "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/"
 STATES_URL = NE + "ne_10m_admin_1_states_provinces.geojson"
@@ -220,20 +221,49 @@ def toon(img):
     return out
 
 
-def papercut(img):
+def cartoon(img):
+    """Photo -> 2D cartoon: detail bachi rehti hai (shape, khidki, khambhe), colours saaf + dark outline."""
+    import cv2
+    a = np.asarray(img.getchannel("A"))
+    bgr = cv2.cvtColor(np.asarray(img.convert("RGB")), cv2.COLOR_RGB2BGR)
+    sm = bgr
+    for _ in range(3):
+        sm = cv2.bilateralFilter(sm, 9, 40, 7)                 # edge bachate hue smooth
+    sm = (np.round(sm / 20.0) * 20).clip(0, 255).astype(np.uint8)   # halka posterize (12+ levels)
+    hsv = cv2.cvtColor(sm, cv2.COLOR_BGR2HSV).astype(np.float32)
+    hsv[..., 1] = np.clip(hsv[..., 1] * 1.25, 0, 255)          # colour thoda gehra
+    hsv[..., 2] = np.clip((hsv[..., 2] - 128) * 1.12 + 134, 0, 255)
+    sm = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+    gray = cv2.medianBlur(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), 3)
+    k = max(3, (img.height // 90) | 1)
+    edges = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 2 * k + 1, 6)
+    edges = cv2.erode(edges, np.ones((2, 2), np.uint8))        # lines thodi moti
+    out = cv2.bitwise_and(sm, sm, mask=edges)
+    out = cv2.addWeighted(out, 1.0, np.zeros_like(out), 0, 0)
+    rgb = cv2.cvtColor(out, cv2.COLOR_BGR2RGB)
+    res = Image.fromarray(rgb).convert("RGBA")
+    res.putalpha(Image.fromarray(a))
+    return res
+
+
+def papercut(img, photo=False):
     """Paper-cut look: kam colours (flat layers), moti safed kinara, halka shadow."""
     a = img.getchannel("A")
-    rgb = img.convert("RGB").filter(ImageFilter.MedianFilter(5))
-    q = rgb.quantize(colors=12, method=Image.MEDIANCUT, dither=Image.NONE).convert("RGB")
-    arr = np.asarray(q, float) / 255
-    arr = np.clip((arr - .5) * 1.12 + .52, 0, 1)                       # thoda vibrant
-    body = Image.fromarray((arr * 255).astype("uint8")).convert("RGBA")
+    if photo:
+        body = cartoon(img)                                            # photo: detail bachao
+    else:
+        rgb = img.convert("RGB").filter(ImageFilter.MedianFilter(5))
+        q = rgb.quantize(colors=12, method=Image.MEDIANCUT, dither=Image.NONE).convert("RGB")
+        arr = np.asarray(q, float) / 255
+        arr = np.clip((arr - .5) * 1.12 + .52, 0, 1)                   # thoda vibrant
+        body = Image.fromarray((arr * 255).astype("uint8")).convert("RGBA")
     body.putalpha(a.point(lambda v: 255 if v > 90 else 0).filter(ImageFilter.GaussianBlur(.8)))
-    pad = 14
+    pad = max(14, img.height // 18)
+    rad = max(5, img.height // 40)
     W2, H2 = img.width + pad * 2, img.height + pad * 2
     mask = Image.new("L", (W2, H2), 0)
     mask.paste(a.point(lambda v: 255 if v > 90 else 0), (pad, pad))
-    border = mask.filter(ImageFilter.MaxFilter(2 * 9 + 1)).filter(ImageFilter.GaussianBlur(1))
+    border = mask.filter(ImageFilter.MaxFilter(2 * rad + 1)).filter(ImageFilter.GaussianBlur(1))
     out = Image.new("RGBA", (W2, H2), (0, 0, 0, 0))
     sh = Image.new("RGBA", (W2, H2), (40, 25, 10, 0))
     sh.putalpha(border.filter(ImageFilter.GaussianBlur(5)).point(lambda v: int(v * .45)))
@@ -256,20 +286,32 @@ def make_sprite(img, remove_bg, style, height):
             from rembg import remove
         except ImportError:
             sys.exit("rembg install karo:  pip install rembg onnxruntime   (ya --no-rembg agar PNG already transparent hai)")
-        img = remove(img.convert("RGB"))
+        from rembg import new_session
+        img = img.convert("RGB")
+        if max(img.size) > 1600:                      # bahut badi photo par memory/slow: pehle chhota karo
+            img.thumbnail((1600, 1600), Image.LANCZOS)
+        img = remove(img, session=new_session(REMBG_MODEL))
     img = img.convert("RGBA")
     a = img.getchannel("A")
     if not illus:
         a = a.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.GaussianBlur(0.8))
     img.putalpha(a)
     img = img.crop(a.point(lambda v: 255 if v > 20 else 0).getbbox())
+    cov = np.asarray(img.getchannel("A")).astype(float).mean() / 255
+    if cov > .93 and not illus:
+        print("WARNING: background hata nahi (mandir ek rectangle ban raha hai). --no-rembg hatao / rembg install karo, "
+              "ya transparent PNG do.", flush=True)
+    if img.width < 700:
+        print(f"WARNING: image chhoti hai ({img.width}px chaudi) -> blur aayega. Kam se kam 1200px wali photo lo.", flush=True)
     img = img.resize((max(1, round(img.width * height / img.height)), height), Image.LANCZOS)
     if style == "auto":
-        style = "original" if illus else "toon"
+        style = "original" if illus else "cartoon"
     if style == "toon":
         img = toon(img)
+    elif style == "cartoon":
+        img = cartoon(img)
     elif style == "papercut":
-        img = papercut(img)
+        img = papercut(img, photo=not illus)
     elif style == "sepia":   # photo ko map ke warm 2D look me milata hai
         rgb = np.asarray(img.convert("RGB"), float) / 255
         g = rgb @ np.array([.299, .587, .114])
@@ -372,7 +414,7 @@ def main():
     ap.add_argument("--caption", default="समुद्र तट पर द्वारका")
     ap.add_argument("--word-times", help="comma separated start seconds per word, e.g. 0.3,0.9,1.4,2.0")
     ap.add_argument("--duration", type=float, default=6.5)
-    ap.add_argument("--style", choices=["auto", "toon", "papercut", "sepia", "original"], default="auto")
+    ap.add_argument("--style", choices=["auto", "cartoon", "toon", "papercut", "sepia", "original"], default="auto")
     ap.add_argument("--temple-height", type=int, default=0, help="0 = auto (state ke size ke hisaab se)")
     ap.add_argument("--temple-frac", type=float, default=0.20, help="mandir ki height = state ki screen height ka itna hissa")
     ap.add_argument("--save-sprite", help="bana hua transparent mandir PNG yaha save karo (baad me --no-rembg --img se reuse)")
@@ -415,14 +457,15 @@ def main():
     st_w = (tb[2] - tb[0]) * cam_state[2] * COS
     th = a.temple_height or int(st_h * a.temple_frac)
     th = int(max(70, min(th, st_h * .30, 320)))
-    sprite = make_sprite(src, not a.no_rembg, a.style, th)
-    if sprite.width > st_w * .38:                      # bahut chauda ho to width se bhi bound karo
-        k = st_w * .38 / sprite.width
+    S2 = 2                                             # sprite 2x banta hai, screen par downscale (sharp)
+    sprite = make_sprite(src, not a.no_rembg, a.style, th * S2)
+    if sprite.width / S2 > st_w * .38:                 # bahut chauda ho to width se bhi bound karo
+        k = st_w * .38 / (sprite.width / S2)
         sprite = sprite.resize((int(sprite.width * k), int(sprite.height * k)), Image.LANCZOS)
     if a.save_sprite:
         sprite.save(a.save_sprite)
         print("sprite saved ->", a.save_sprite, flush=True)
-    print(f"temple sprite: {sprite.width}x{sprite.height}px (state on screen: {st_w:.0f}x{st_h:.0f}px)", flush=True)
+    print(f"temple sprite: {sprite.width // S2}x{sprite.height // S2}px (state on screen: {st_w:.0f}x{st_h:.0f}px)", flush=True)
 
     f_pill, f_cap = get_font(a.font, 54), get_font(a.font, 58)
     words = a.caption.split()
@@ -470,7 +513,7 @@ def main():
             k = ease_back(kk)
             ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
             od = ImageDraw.Draw(ov)
-            sw, sh_ = max(1, int(sprite.width * k)), max(1, int(sprite.height * k))
+            sw, sh_ = max(1, int(sprite.width * k / S2)), max(1, int(sprite.height * k / S2))
             od.ellipse([px - sw * .5, py - 6, px + sw * .5, py + 8], fill=(0, 0, 0, 110))
             frame.alpha_composite(ov)
             sp = sprite.resize((sw, sh_), Image.LANCZOS)
