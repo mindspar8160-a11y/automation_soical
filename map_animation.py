@@ -457,12 +457,9 @@ def main():
             import random
             exts = (".png", ".webp", ".jpg", ".jpeg")
             files = {os.path.splitext(f)[0]: f for f in sorted(os.listdir(d)) if f.lower().endswith(exts)} if os.path.isdir(d) else {}
-            ok = [k for k in files if meta_all.get(k, {}).get("lat") is not None and meta_all.get(k, {}).get("lon") is not None]
-            skipped = sorted(set(files) - set(ok))
-            if skipped:
-                print("SKIP (temples.json me lat/lon nahi):", ", ".join(skipped), flush=True)
+            ok = sorted(files)
             if not ok:
-                sys.exit(f"{d}/ me koi mandir nahi jiski image + temples.json entry (lat/lon) dono ho.")
+                sys.exit(f"{d}/ me koi image nahi mili (.png/.webp/.jpg).")
             rnd = random.Random(a.seed) if a.seed is not None else random
             a.temple = rnd.choice(ok)
             print(f"random mandir chuna: {a.temple}  (total {len(ok)} me se)", flush=True)
@@ -496,14 +493,25 @@ def main():
             sys.exit("Wikipedia page par image nahi mili. --img se photo do.")
     else:
         sys.exit("--wiki ya --img do")
-    if lat is None or lon is None:
+    if (lat is None or lon is None) and not a.img:
         sys.exit("Coordinates nahi mile. --lat aur --lon do.")
     src = Image.open(io.BytesIO(raw))
-    print(f"temple location: {lat:.4f}, {lon:.4f}", flush=True)
+    if lat is not None and lon is not None:
+        print(f"temple location: {lat:.4f}, {lon:.4f}", flush=True)
 
     # --- map data
     target, others, neigh = load_geo(a.states_geojson or cached(STATES_URL),
                                      a.countries_geojson or cached(COUNTRIES_URL), a.state)
+    if lat is None or lon is None:
+        ring = max((r for r, _ in target["rings"]), key=len)
+        x, y = ring[:, 0], ring[:, 1]
+        x1, y1 = np.roll(x, -1), np.roll(y, -1)
+        cr = x * y1 - x1 * y
+        A = cr.sum() / 2
+        lon = float(((x + x1) * cr).sum() / (6 * A)) if A else float(x.mean())
+        lat = float(((y + y1) * cr).sum() / (6 * A)) if A else float(y.mean())
+        print(f"NOTE: lat/lon nahi diya -> state ka beech ({lat:.3f}, {lon:.3f}) par mandir rakha. "
+              f"Sahi jagah ke liye temples.json me lat/lon do.", flush=True)
     cam_india = fit(bounds(others + [target]), .86, .50)
     cam_state = fit(bounds([target]), .94, .52)
     bg, vig = make_bg()
