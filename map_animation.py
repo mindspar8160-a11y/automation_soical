@@ -223,7 +223,11 @@ def toon(img):
 
 def cartoon(img):
     """Photo -> 2D cartoon: detail bachi rehti hai (shape, khidki, khambhe), colours saaf + dark outline."""
-    import cv2
+    try:
+        import cv2
+    except ImportError:
+        print("NOTE: opencv nahi mila -> simple toon style (behtar result: pip install opencv-python-headless)", flush=True)
+        return toon(img)
     a = np.asarray(img.getchannel("A"))
     bgr = cv2.cvtColor(np.asarray(img.convert("RGB")), cv2.COLOR_RGB2BGR)
     sm = bgr
