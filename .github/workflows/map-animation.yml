@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       temple:
-        description: "random = temples/ folder se koi bhi mandir | ya naam likho (e.g. dwarka) | khali = Wikipedia photo"
+        description: "random = temples/ folder ki images me se koi bhi | ya image ka naam likho (bina .png ke)"
         default: "random"
       wiki:
         description: "Sirf tab: Wikipedia title (jab temple khali ho)"
         default: ""
       state:
-        description: "State (English) - khali = temples.json se"
+        description: "State (English) - khali = temples.json se, wo bhi na ho to Gujarat"
         default: ""
       state_hi:
         description: "State (Hindi) - khali = temples.json se"
@@ -19,10 +19,10 @@ on:
         description: "Hindi caption - khali = temples.json se"
         default: ""
       lat:
-        description: "Latitude - khali = temples.json se"
+        description: "Latitude - khali = temples.json se, wo bhi na ho to state ka beech"
         default: ""
       lon:
-        description: "Longitude - khali = temples.json se"
+        description: "Longitude - khali = temples.json se, wo bhi na ho to state ka beech"
         default: ""
 
 jobs:
@@ -69,4 +69,3 @@ jobs:
         with:
           name: map-animation
           path: map_animation.mp4
-          
