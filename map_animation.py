@@ -175,19 +175,102 @@ def wiki_info(title):
     return (fetch(thumb) if thumb else None), co.get("lat"), co.get("lon")
 
 
+def knockout_white(img, thresh=38):
+    """White/plain background wali illustration (jaisi aapne bheji) -> transparent, bina rembg ke."""
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    key = (255, 0, 255)
+    for pt in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (w // 2, 0), (w // 2, h - 1)]:
+        if rgb.getpixel(pt) != key and sum(rgb.getpixel(pt)) > 690:
+            ImageDraw.floodfill(rgb, pt, key, thresh=thresh)
+    arr = np.asarray(rgb)
+    bgmask = (arr[..., 0] == 255) & (arr[..., 1] == 0) & (arr[..., 2] == 255)
+    out = img.convert("RGBA")
+    alpha = Image.fromarray(np.where(bgmask, 0, 255).astype("uint8"), "L").filter(ImageFilter.GaussianBlur(0.7))
+    out.putalpha(alpha)
+    return out
+
+
+def is_illustration(img):
+    """Corners safed + kam colours = flat 2D illustration (photo nahi)."""
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    corners = [rgb.getpixel(p) for p in [(2, 2), (w - 3, 2), (2, h - 3), (w - 3, h - 3)]]
+    white = all(sum(c) > 720 for c in corners)
+    small = np.asarray(rgb.resize((64, 64)))
+    ncol = len({tuple(p // 32) for p in small.reshape(-1, 3)})
+    return white and ncol < 90
+
+
+def toon(img):
+    """Photo ko 2D illustration look do (flat colours + dark outline) taaki bheji hui image jaisa lage."""
+    a = img.getchannel("A")
+    rgb = img.convert("RGB").filter(ImageFilter.MedianFilter(5))
+    arr = np.asarray(rgb, float)
+    arr = np.clip((arr / 255 - .5) * 1.15 + .56, 0, 1)
+    arr = np.round(arr * 6) / 6                                  # posterize
+    flat = Image.fromarray((arr * 255).astype("uint8"))
+    edges = rgb.convert("L").filter(ImageFilter.GaussianBlur(1)).filter(ImageFilter.FIND_EDGES)
+    e = np.asarray(edges, float)
+    e = np.clip(e * 4, 0, 255) / 255
+    ink = np.array([60, 40, 25], float)
+    outl = np.asarray(flat, float) * (1 - e[..., None] * .75) + ink * e[..., None] * .75
+    out = Image.fromarray(outl.astype("uint8")).convert("RGBA")
+    out.putalpha(a)
+    return out
+
+
+def papercut(img):
+    """Paper-cut look: kam colours (flat layers), moti safed kinara, halka shadow."""
+    a = img.getchannel("A")
+    rgb = img.convert("RGB").filter(ImageFilter.MedianFilter(5))
+    q = rgb.quantize(colors=12, method=Image.MEDIANCUT, dither=Image.NONE).convert("RGB")
+    arr = np.asarray(q, float) / 255
+    arr = np.clip((arr - .5) * 1.12 + .52, 0, 1)                       # thoda vibrant
+    body = Image.fromarray((arr * 255).astype("uint8")).convert("RGBA")
+    body.putalpha(a.point(lambda v: 255 if v > 90 else 0).filter(ImageFilter.GaussianBlur(.8)))
+    pad = 14
+    W2, H2 = img.width + pad * 2, img.height + pad * 2
+    mask = Image.new("L", (W2, H2), 0)
+    mask.paste(a.point(lambda v: 255 if v > 90 else 0), (pad, pad))
+    border = mask.filter(ImageFilter.MaxFilter(2 * 9 + 1)).filter(ImageFilter.GaussianBlur(1))
+    out = Image.new("RGBA", (W2, H2), (0, 0, 0, 0))
+    sh = Image.new("RGBA", (W2, H2), (40, 25, 10, 0))
+    sh.putalpha(border.filter(ImageFilter.GaussianBlur(5)).point(lambda v: int(v * .45)))
+    out.alpha_composite(sh, (4, 6))
+    white = Image.new("RGBA", (W2, H2), (252, 248, 238, 255))
+    white.putalpha(border)
+    out.alpha_composite(white)
+    out.alpha_composite(body, (pad, pad))
+    return out
+
+
 def make_sprite(img, remove_bg, style, height):
-    if remove_bg:
+    illus = is_illustration(img) and img.mode != "RGBA"
+    if img.mode == "RGBA" and img.getchannel("A").getextrema()[0] < 250:
+        pass                                   # already transparent PNG
+    elif illus:
+        img = knockout_white(img)              # aapki jaisi image: sirf safed background hatao
+    elif remove_bg:
         try:
             from rembg import remove
         except ImportError:
             sys.exit("rembg install karo:  pip install rembg onnxruntime   (ya --no-rembg agar PNG already transparent hai)")
         img = remove(img.convert("RGB"))
     img = img.convert("RGBA")
-    a = img.getchannel("A").filter(ImageFilter.MinFilter(3)).filter(ImageFilter.GaussianBlur(0.8))
+    a = img.getchannel("A")
+    if not illus:
+        a = a.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.GaussianBlur(0.8))
     img.putalpha(a)
     img = img.crop(a.point(lambda v: 255 if v > 20 else 0).getbbox())
     img = img.resize((max(1, round(img.width * height / img.height)), height), Image.LANCZOS)
-    if style == "sepia":   # photo ko map ke warm 2D look me milata hai
+    if style == "auto":
+        style = "original" if illus else "toon"
+    if style == "toon":
+        img = toon(img)
+    elif style == "papercut":
+        img = papercut(img)
+    elif style == "sepia":   # photo ko map ke warm 2D look me milata hai
         rgb = np.asarray(img.convert("RGB"), float) / 255
         g = rgb @ np.array([.299, .587, .114])
         tint = np.stack([g + .10, g * .85 + .06, g * .60 + .02], -1)
@@ -289,8 +372,10 @@ def main():
     ap.add_argument("--caption", default="समुद्र तट पर द्वारका")
     ap.add_argument("--word-times", help="comma separated start seconds per word, e.g. 0.3,0.9,1.4,2.0")
     ap.add_argument("--duration", type=float, default=6.5)
-    ap.add_argument("--style", choices=["sepia", "original"], default="sepia")
-    ap.add_argument("--temple-height", type=int, default=240)
+    ap.add_argument("--style", choices=["auto", "toon", "papercut", "sepia", "original"], default="auto")
+    ap.add_argument("--temple-height", type=int, default=0, help="0 = auto (state ke size ke hisaab se)")
+    ap.add_argument("--temple-frac", type=float, default=0.20, help="mandir ki height = state ki screen height ka itna hissa")
+    ap.add_argument("--save-sprite", help="bana hua transparent mandir PNG yaha save karo (baad me --no-rembg --img se reuse)")
     ap.add_argument("--audio")
     ap.add_argument("--font")
     ap.add_argument("--ss", type=int, default=2, help="supersampling (1 = fast, 2 = smooth)")
@@ -313,7 +398,7 @@ def main():
         sys.exit("--wiki ya --img do")
     if lat is None or lon is None:
         sys.exit("Coordinates nahi mile. --lat aur --lon do.")
-    sprite = make_sprite(Image.open(io.BytesIO(raw)), not a.no_rembg, a.style, a.temple_height)
+    src = Image.open(io.BytesIO(raw))
     print(f"temple location: {lat:.4f}, {lon:.4f}", flush=True)
 
     # --- map data
@@ -323,6 +408,21 @@ def main():
     cam_state = fit(bounds([target]), .94, .52)
     bg, vig = make_bg()
     SS = a.ss
+
+    # --- mandir ka size state (map) ke hisaab se: kabhi map se bada nahi
+    tb = bounds([target])
+    st_h = (tb[3] - tb[1]) * cam_state[2]
+    st_w = (tb[2] - tb[0]) * cam_state[2] * COS
+    th = a.temple_height or int(st_h * a.temple_frac)
+    th = int(max(70, min(th, st_h * .30, 320)))
+    sprite = make_sprite(src, not a.no_rembg, a.style, th)
+    if sprite.width > st_w * .38:                      # bahut chauda ho to width se bhi bound karo
+        k = st_w * .38 / sprite.width
+        sprite = sprite.resize((int(sprite.width * k), int(sprite.height * k)), Image.LANCZOS)
+    if a.save_sprite:
+        sprite.save(a.save_sprite)
+        print("sprite saved ->", a.save_sprite, flush=True)
+    print(f"temple sprite: {sprite.width}x{sprite.height}px (state on screen: {st_w:.0f}x{st_h:.0f}px)", flush=True)
 
     f_pill, f_cap = get_font(a.font, 54), get_font(a.font, 58)
     words = a.caption.split()
@@ -363,17 +463,26 @@ def main():
         frame.alpha_composite(layer)
         frame.alpha_composite(vig)
 
-        # --- temple pop-up
+        # --- temple pin + pop-up (mandir ka neecha ka beech wala point = exact map location)
         if t >= T_POP:
-            k = ease_back((t - T_POP) / 0.6)
-            px, py = to_screen(lon, lat, cam)
+            px, py = to_screen(lon, lat, cam)          # har frame map ke saath chipka rehta hai
+            kk = (t - T_POP) / 0.6
+            k = ease_back(kk)
+            ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            od = ImageDraw.Draw(ov)
             sw, sh_ = max(1, int(sprite.width * k)), max(1, int(sprite.height * k))
+            od.ellipse([px - sw * .5, py - 6, px + sw * .5, py + 8], fill=(0, 0, 0, 110))
+            frame.alpha_composite(ov)
             sp = sprite.resize((sw, sh_), Image.LANCZOS)
-            drop = (1 - min((t - T_POP) / .6, 1)) * 40
-            base = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            ImageDraw.Draw(base).ellipse([px - sw * .5, py - 8, px + sw * .5, py + 12], fill=(0, 0, 0, 110))
-            frame.alpha_composite(base.filter(ImageFilter.GaussianBlur(6)))
-            frame.alpha_composite(sp, (int(px - sw / 2), int(py - sh_ + 6 - drop)))
+            drop = (1 - min(kk, 1)) * 40
+            frame.alpha_composite(sp, (int(px - sw / 2), int(py - sh_ + 4 - drop)))
+            # location pin (mandir ke aage, exact coordinate par)
+            pv = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            pd = ImageDraw.Draw(pv)
+            r = 18 * min(max(kk * 2, 0), 1) + 4 * math.sin(max(t - T_POP, 0) * 5) * (kk > 1)
+            pd.ellipse([px - r - 8, py - r * .45, px + r + 8, py + r * .45 + 14], outline=(190, 45, 25, 200), width=4)
+            pd.ellipse([px - 10, py - 4, px + 10, py + 16], fill=RED, outline=(255, 255, 255, 255), width=3)
+            frame.alpha_composite(pv)
 
         # --- UI text
         ui = Image.new("RGBA", (W, H), (0, 0, 0, 0))
