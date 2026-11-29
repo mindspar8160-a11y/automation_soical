@@ -182,7 +182,8 @@ def knockout_white(img, thresh=38):
     w, h = rgb.size
     key = (255, 0, 255)
     for pt in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (w // 2, 0), (w // 2, h - 1)]:
-        if rgb.getpixel(pt) != key and sum(rgb.getpixel(pt)) > 690:
+        sm = sum(rgb.getpixel(pt))
+        if rgb.getpixel(pt) != key and (sm > 690 or sm < 70):      # safed ya kaala background
             ImageDraw.floodfill(rgb, pt, key, thresh=thresh)
     arr = np.asarray(rgb)
     bgmask = (arr[..., 0] == 255) & (arr[..., 1] == 0) & (arr[..., 2] == 255)
@@ -190,6 +191,14 @@ def knockout_white(img, thresh=38):
     alpha = Image.fromarray(np.where(bgmask, 0, 255).astype("uint8"), "L").filter(ImageFilter.GaussianBlur(0.7))
     out.putalpha(alpha)
     return out
+
+
+def flat_black_bg(img):
+    """Chaaro kone ek jaise kaale = kaala background wali image (alpha nahi)."""
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    pts = [(2, 2), (w - 3, 2), (2, h - 3), (w - 3, h - 3), (w // 2, 2), (w // 2, h - 3), (2, h // 2), (w - 3, h // 2)]
+    return all(sum(rgb.getpixel(p)) < 60 for p in pts)
 
 
 def is_illustration(img):
@@ -280,9 +289,11 @@ def papercut(img, photo=False):
 
 
 def make_sprite(img, remove_bg, style, height):
-    illus = is_illustration(img) and img.mode != "RGBA"
-    if img.mode == "RGBA" and img.getchannel("A").getextrema()[0] < 250:
-        pass                                   # already transparent PNG
+    has_alpha = img.mode in ("RGBA", "LA") and img.convert("RGBA").getchannel("A").getextrema()[0] < 250
+    black_bg = (not has_alpha) and flat_black_bg(img)
+    illus = (is_illustration(img) or black_bg) and not has_alpha
+    if has_alpha:
+        img = img.convert("RGBA")              # already transparent PNG: jaisa hai waisa
     elif illus:
         img = knockout_white(img)              # aapki jaisi image: sirf safed background hatao
     elif remove_bg:
@@ -297,19 +308,21 @@ def make_sprite(img, remove_bg, style, height):
         img = remove(img, session=new_session(REMBG_MODEL))
     img = img.convert("RGBA")
     a = img.getchannel("A")
-    if not illus:
+    if not illus and not has_alpha:
         a = a.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.GaussianBlur(0.8))
+    elif black_bg:                                  # kaale kinare ki jhalar hatao: alpha 2px andar
+        a = a.filter(ImageFilter.MinFilter(7)).filter(ImageFilter.GaussianBlur(1.0))
     img.putalpha(a)
     img = img.crop(a.point(lambda v: 255 if v > 20 else 0).getbbox())
     cov = np.asarray(img.getchannel("A")).astype(float).mean() / 255
-    if cov > .93 and not illus:
+    if cov > .93 and not illus and not has_alpha:
         print("WARNING: background hata nahi (mandir ek rectangle ban raha hai). --no-rembg hatao / rembg install karo, "
               "ya transparent PNG do.", flush=True)
-    if img.width < 700:
-        print(f"WARNING: image chhoti hai ({img.width}px chaudi) -> blur aayega. Kam se kam 1200px wali photo lo.", flush=True)
+    if img.width < 450:
+        print(f"WARNING: image chhoti hai ({img.width}px chaudi) -> blur aayega. Kam se kam 600px chaudi PNG lo.", flush=True)
     img = img.resize((max(1, round(img.width * height / img.height)), height), Image.LANCZOS)
     if style == "auto":
-        style = "original" if illus else "cartoon"
+        style = "original" if (illus or has_alpha) else "cartoon"
     if style == "toon":
         img = toon(img)
     elif style == "cartoon":
@@ -408,14 +421,17 @@ def make_bg():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--wiki", help="Wikipedia article title, e.g. 'Dwarkadhish Temple'")
+    ap.add_argument("--temple", help="temples/ folder me mandir ka naam (e.g. dwarka), ya 'random' = folder se koi bhi")
+    ap.add_argument("--temple-dir", default="temples")
+    ap.add_argument("--seed", type=int, help="random chunav fix karna ho to")
     ap.add_argument("--img", help="local mandir ki jpg/png (wiki ki jagah)")
     ap.add_argument("--no-rembg", action="store_true", help="image already transparent PNG hai")
     ap.add_argument("--lat", type=float)
     ap.add_argument("--lon", type=float)
-    ap.add_argument("--state", default="Gujarat", help="English state name (Natural Earth)")
-    ap.add_argument("--state-hi", default="गुजरात")
+    ap.add_argument("--state", help="English state name (Natural Earth)")
+    ap.add_argument("--state-hi")
     ap.add_argument("--india-hi", default="भारत")
-    ap.add_argument("--caption", default="समुद्र तट पर द्वारका")
+    ap.add_argument("--caption")
     ap.add_argument("--word-times", help="comma separated start seconds per word, e.g. 0.3,0.9,1.4,2.0")
     ap.add_argument("--duration", type=float, default=6.5)
     ap.add_argument("--style", choices=["auto", "cartoon", "toon", "papercut", "sepia", "original"], default="auto")
@@ -429,6 +445,44 @@ def main():
     ap.add_argument("--countries-geojson")
     ap.add_argument("--out", default="map_animation.mp4")
     a = ap.parse_args()
+
+    # --- temples/ folder se mandir (image + metadata)
+    if a.temple:
+        d = a.temple_dir
+        meta_all = {}
+        mp = os.path.join(d, "temples.json")
+        if os.path.exists(mp):
+            meta_all = json.load(open(mp, encoding="utf-8"))
+        if a.temple.lower() == "random":
+            import random
+            exts = (".png", ".webp", ".jpg", ".jpeg")
+            files = {os.path.splitext(f)[0]: f for f in sorted(os.listdir(d)) if f.lower().endswith(exts)} if os.path.isdir(d) else {}
+            ok = [k for k in files if meta_all.get(k, {}).get("lat") is not None and meta_all.get(k, {}).get("lon") is not None]
+            skipped = sorted(set(files) - set(ok))
+            if skipped:
+                print("SKIP (temples.json me lat/lon nahi):", ", ".join(skipped), flush=True)
+            if not ok:
+                sys.exit(f"{d}/ me koi mandir nahi jiski image + temples.json entry (lat/lon) dono ho.")
+            rnd = random.Random(a.seed) if a.seed is not None else random
+            a.temple = rnd.choice(ok)
+            print(f"random mandir chuna: {a.temple}  (total {len(ok)} me se)", flush=True)
+        meta = meta_all.get(a.temple, {})
+        if not a.img:
+            cands = [os.path.join(d, a.temple + e) for e in (".png", ".webp", ".PNG", ".jpg", ".jpeg")]
+            cands.insert(0, os.path.join(d, meta.get("file", "")) if meta.get("file") else "")
+            found = [c for c in cands if c and os.path.isfile(c)]
+            if not found:
+                have = sorted(os.listdir(d)) if os.path.isdir(d) else []
+                sys.exit(f"'{a.temple}' ki image {d}/ me nahi mili. Folder me hai: {', '.join(have) or '(folder nahi hai)'}")
+            a.img = found[0]
+        a.lat = a.lat if a.lat is not None else meta.get("lat")
+        a.lon = a.lon if a.lon is not None else meta.get("lon")
+        a.state = a.state or meta.get("state")
+        a.state_hi = a.state_hi or meta.get("state_hi")
+        a.caption = a.caption or meta.get("caption")
+    a.state = a.state or "Gujarat"
+    a.state_hi = a.state_hi or "गुजरात"
+    a.caption = a.caption or "समुद्र तट पर द्वारका"
 
     # --- temple image + location
     raw, lat, lon = None, a.lat, a.lon
