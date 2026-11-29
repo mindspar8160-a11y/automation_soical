@@ -1,0 +1,54 @@
+name: Map animation
+
+on:
+  workflow_dispatch:
+    inputs:
+      wiki:
+        description: "Wikipedia title of the temple (English)"
+        default: "Dwarkadhish Temple"
+      state:
+        description: "State name in English"
+        default: "Gujarat"
+      state_hi:
+        description: "State name in Hindi"
+        default: "गुजरात"
+      caption:
+        description: "Hindi caption"
+        default: "समुद्र तट पर द्वारका"
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: System packages (ffmpeg + Hindi font + text shaping)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-noto-core libraqm0 libfribidi0
+
+      - name: Python packages
+        run: pip install pillow numpy rembg onnxruntime
+
+      - name: Render video
+        env:
+          WIKI: ${{ inputs.wiki }}
+          STATE: ${{ inputs.state }}
+          STATE_HI: ${{ inputs.state_hi }}
+          CAPTION: ${{ inputs.caption }}
+        run: |
+          python map_animation.py \
+            --wiki "$WIKI" \
+            --state "$STATE" \
+            --state-hi "$STATE_HI" \
+            --caption "$CAPTION" \
+            --out map_animation.mp4
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: map-animation
+          path: map_animation.mp4
